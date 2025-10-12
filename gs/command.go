@@ -3,10 +3,12 @@ package gs
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -599,26 +601,48 @@ func (cmd *GSCommand) isFieldFlag(flagName string) bool {
 	return false
 }
 
-// findTSVFile searches for TSV files in command arguments
+// findTSVFile searches for TSV/CSV/JSONL files in command arguments
+// Renamed to findDataFile but kept old name for compatibility
 func (cmd *GSCommand) findTSVFile(args []string) string {
+	return cmd.findDataFile(args)
+}
+
+// findDataFile searches for data files (TSV/CSV/JSONL) in command arguments
+func (cmd *GSCommand) findDataFile(args []string) string {
 	for i, arg := range args {
-		// Case 1: TSV/CSV file after flags like -argv
+		// Case 1: Data file after flags like -argv
 		if i > 0 && (args[i-1] == "-argv" || strings.HasSuffix(args[i-1], "-file")) {
-			if strings.HasSuffix(arg, ".tsv") || strings.HasSuffix(arg, ".csv") {
+			if isDataFile(arg) {
 				return arg
 			}
 		}
-		
-		// Case 2: Direct TSV/CSV file argument (bare argument, not following a flag)
-		if (strings.HasSuffix(arg, ".tsv") || strings.HasSuffix(arg, ".csv")) && !strings.HasPrefix(arg, "-") {
+
+		// Case 2: Direct data file argument (bare argument, not following a flag)
+		if isDataFile(arg) && !strings.HasPrefix(arg, "-") {
 			// Make sure it's not immediately after a flag that takes a value (exclude -argv case handled above)
 			if i == 0 || !strings.HasPrefix(args[i-1], "-") || args[i-1] == "-" || args[i-1] == "+" {
 				return arg // This is a positional argument
 			}
 		}
 	}
-	
+
+	// Check for stdin indicator
+	for _, arg := range args {
+		if arg == "-" {
+			return "-"
+		}
+	}
+
 	return ""
+}
+
+// isDataFile checks if a filename has a supported data file extension
+func isDataFile(filename string) bool {
+	lower := strings.ToLower(filename)
+	return strings.HasSuffix(lower, ".tsv") ||
+	       strings.HasSuffix(lower, ".csv") ||
+	       strings.HasSuffix(lower, ".jsonl") ||
+	       strings.HasSuffix(lower, ".json")
 }
 
 // completeField provides field name completion for a TSV file
@@ -640,30 +664,72 @@ func (cmd *GSCommand) completeField(filename, partial string) ([]string, error) 
 	return matches, nil
 }
 
-// getFields reads and caches field names from a TSV file
+// getFields reads and caches field names from a data file (TSV/CSV/JSONL)
 func (cmd *GSCommand) getFields(filename string) ([]string, error) {
 	// Check cache first
 	if fields, exists := cmd.fieldCache[filename]; exists {
 		return fields, nil
 	}
-	
+
+	// Handle stdin
+	if filename == "-" || filename == "" {
+		// For stdin, we can't easily peek without consuming
+		// Return empty for now - could be enhanced later
+		return []string{}, nil
+	}
+
 	file, err := os.Open(filename)
 	if err != nil {
 		return nil, fmt.Errorf("opening file %s: %w", filename, err)
 	}
 	defer file.Close()
-	
-	scanner := bufio.NewScanner(file)
-	if !scanner.Scan() {
-		return nil, fmt.Errorf("file %s is empty", filename)
+
+	var fields []string
+
+	// Detect file type and parse accordingly
+	if strings.HasSuffix(strings.ToLower(filename), ".jsonl") ||
+	   strings.HasSuffix(strings.ToLower(filename), ".json") {
+		fields, err = cmd.readJSONLFields(file)
+	} else {
+		// TSV/CSV format
+		scanner := bufio.NewScanner(file)
+		if !scanner.Scan() {
+			return nil, fmt.Errorf("file %s is empty", filename)
+		}
+		headerLine := scanner.Text()
+		fields = cmd.parseTSVHeader(headerLine)
 	}
-	
-	headerLine := scanner.Text()
-	fields := cmd.parseTSVHeader(headerLine)
-	
+
+	if err != nil {
+		return nil, err
+	}
+
 	// Cache the result
 	cmd.fieldCache[filename] = fields
-	
+
+	return fields, nil
+}
+
+// readJSONLFields reads field names from a JSONL file by parsing the first record
+func (cmd *GSCommand) readJSONLFields(file *os.File) ([]string, error) {
+	scanner := bufio.NewScanner(file)
+	if !scanner.Scan() {
+		return nil, fmt.Errorf("JSONL file is empty")
+	}
+
+	// Parse first line as JSON object
+	var record map[string]interface{}
+	if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+		return nil, fmt.Errorf("parsing JSONL: %w", err)
+	}
+
+	// Extract field names and sort them for consistent ordering
+	fields := make([]string, 0, len(record))
+	for k := range record {
+		fields = append(fields, k)
+	}
+	sort.Strings(fields)
+
 	return fields, nil
 }
 
@@ -879,7 +945,7 @@ func (cmd *GSCommand) completeContent(filename, fieldName, partial string) ([]st
 	return matches, nil
 }
 
-// getFieldValues scans TSV file and returns unique values for a specific field
+// getFieldValues scans data file (TSV/CSV/JSONL) and returns unique values for a specific field
 func (cmd *GSCommand) getFieldValues(filename, fieldName string) ([]string, error) {
 	// Check cache first
 	if fileCache, exists := cmd.contentCache[filename]; exists {
@@ -887,28 +953,55 @@ func (cmd *GSCommand) getFieldValues(filename, fieldName string) ([]string, erro
 			return values, nil
 		}
 	}
-	
+
 	// Initialize file cache if needed
 	if _, exists := cmd.contentCache[filename]; !exists {
 		cmd.contentCache[filename] = make(map[string][]string)
 	}
-	
+
+	// Handle stdin
+	if filename == "-" || filename == "" {
+		return []string{}, nil
+	}
+
 	// Open file and parse content
 	file, err := os.Open(filename)
 	if err != nil {
 		return nil, fmt.Errorf("opening file %s: %w", filename, err)
 	}
 	defer file.Close()
-	
+
+	var result []string
+
+	// Detect file type and parse accordingly
+	if strings.HasSuffix(strings.ToLower(filename), ".jsonl") ||
+	   strings.HasSuffix(strings.ToLower(filename), ".json") {
+		result, err = cmd.readJSONLFieldValues(file, fieldName)
+	} else {
+		result, err = cmd.readTSVFieldValues(file, fieldName)
+	}
+
+	if err != nil {
+		return []string{}, nil // Return empty on error
+	}
+
+	// Cache the result
+	cmd.contentCache[filename][fieldName] = result
+
+	return result, nil
+}
+
+// readTSVFieldValues reads unique values for a field from TSV/CSV file
+func (cmd *GSCommand) readTSVFieldValues(file *os.File, fieldName string) ([]string, error) {
 	scanner := bufio.NewScanner(file)
 	if !scanner.Scan() {
-		return nil, fmt.Errorf("file %s is empty", filename)
+		return nil, fmt.Errorf("file is empty")
 	}
-	
+
 	// Parse header to get field positions
 	headerLine := scanner.Text()
 	fields := cmd.parseTSVHeader(headerLine)
-	
+
 	// Find the field index
 	fieldIndex := -1
 	for i, field := range fields {
@@ -959,10 +1052,58 @@ func (cmd *GSCommand) getFieldValues(filename, fieldName string) ([]string, erro
 			}
 		}
 	}
-	
-	// Cache the result
-	cmd.contentCache[filename][fieldName] = result
-	
+
+	return result, nil
+}
+
+// readJSONLFieldValues reads unique values for a field from JSONL file
+func (cmd *GSCommand) readJSONLFieldValues(file *os.File, fieldName string) ([]string, error) {
+	scanner := bufio.NewScanner(file)
+
+	values := make(map[string]bool) // Use map to track unique values
+	linesScanned := 0
+
+	for scanner.Scan() && linesScanned < cmd.scanDepth {
+		// Parse each line as JSON object
+		var record map[string]interface{}
+		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+			// Skip malformed lines
+			continue
+		}
+
+		// Extract value for the specified field
+		if val, exists := record[fieldName]; exists && val != nil {
+			// Convert value to string for completion
+			var strVal string
+			switch v := val.(type) {
+			case string:
+				strVal = v
+			case float64:
+				strVal = fmt.Sprintf("%g", v) // Use %g to avoid unnecessary decimals
+			case bool:
+				strVal = fmt.Sprintf("%v", v)
+			default:
+				// For complex types, use JSON representation
+				if jsonBytes, err := json.Marshal(v); err == nil {
+					strVal = string(jsonBytes)
+				}
+			}
+
+			if strVal != "" {
+				values[strVal] = true
+			}
+		}
+
+		linesScanned++
+	}
+
+	// Convert map to sorted slice
+	result := make([]string, 0, len(values))
+	for value := range values {
+		result = append(result, value)
+	}
+	sort.Strings(result)
+
 	return result, nil
 }
 
